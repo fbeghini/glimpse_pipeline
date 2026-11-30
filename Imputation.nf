@@ -9,7 +9,6 @@ ref = file(params.referenceGenome)
 
 process align {
 	cache "lenient"
-	executor "slurm"
 
 	input:
 		tuple val(pair_id), path(reads)
@@ -50,7 +49,6 @@ process align {
 
 process chunk {
 	cache "lenient"
-	executor "slurm"
 	module 'BCFtools/1.16-GCCcore-10.2.0'
 	input:
 		tuple path(sites_vcf), path(sites_vcf_index)
@@ -75,7 +73,6 @@ process chunk {
 
 
 process reference_by_chrom {
-	// executor "local" // DEBUG
 	cpus 1
 	memory "5 GB" // DEBUG
 	module 'BCFtools/1.16-GCCcore-10.2.0'
@@ -97,7 +94,6 @@ process reference_by_chrom {
 }
 
 process split_reference {
-	executor "slurm"
 	memory "5 GB"
 	cpus 1
 		storeDir "${params.out}/results/split_reference"
@@ -122,8 +118,6 @@ process impute_chunks {
 	errorStrategy "retry"
 	maxRetries 3
 	cache "lenient"
-	executor "slurm"
-	// executor "local" //DEBUG
 	module 'parallel/20210322-GCCcore-10.2.0'
 	memory { 25.GB * task.attempt }
 	time "24h"
@@ -148,7 +142,6 @@ process ligate_chunks {
 	//errorStrategy "retry"
 	//maxRetries 3
 	cache	 "lenient"
-	executor "slurm"
 	memory "4 GB"
 	time "12h"
 	
