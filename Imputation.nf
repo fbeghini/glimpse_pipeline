@@ -129,11 +129,31 @@ process impute_chunks {
 		tuple val(pair_id), val(chrom), path("*.imputed.bcf")
 		path("*.imputed.log")
 
-	publishDir "results/logs/impute/", pattern: "*.imputed.log", mode: "move"
-	publishDir "results/imputed_chunks/", pattern: "*.imputed.bcf", mode: "symlink"
-	
+	publishDir "${params.out}/results/logs/impute/", pattern: "*.imputed.log", mode: "copy"
+	publishDir "${params.out}/results/imputed_chunks/", pattern: "*.imputed.bcf", mode: "symlink"
+
+	script:
+	def chunk_cache = "${params.impute_cache}/${pair_id}/${chrom}"
 	"""
-	${params.parallel} --joblog log --resume-failed -j ${task.cpus} --trim rl ${params.phase_exec} --bam-file ${bam} --reference {} --threads 1 --output ${pair_id}.{}.imputed.bcf --log ${pair_id}.{}.imputed.log ::: ${bins}
+	mkdir -p "${chunk_cache}"
+
+	# The joblog and the chunk outputs both live in ${chunk_cache}, outside the work
+	# directory that Nextflow recreates on every attempt. --resume-failed then
+	# re-runs only the chunks the joblog does not record as successful, so a
+	# retry (walltime, OOM, resources not granted) keeps the work already done.
+	${params.parallel} --joblog "${chunk_cache}/joblog" --resume-failed -j ${task.cpus} --trim rl \\
+		${params.phase_exec} --bam-file ${bam} --reference {} --threads 1 \\
+		--output "${chunk_cache}/${pair_id}.{}.imputed.bcf" \\
+		--log "${chunk_cache}/${pair_id}.{}.imputed.log" ::: ${bins}
+
+	# Link the chunks of this task into the work dir as its declared outputs.
+	# The existence test matters: "ln -s" happily creates a dangling link, which
+	# would let a silently skipped chunk through as a valid output.
+	for b in ${bins}; do
+		bcf="${chunk_cache}/${pair_id}.\${b}.imputed.bcf"
+		[ -s "\${bcf}" ] || { echo "missing imputed chunk: \${bcf}" 1>&2; exit 1; }
+		ln -sf "\${bcf}" "\${bcf}.csi" "${chunk_cache}/${pair_id}.\${b}.imputed.log" .
+	done
 	"""
 }
 
@@ -144,7 +164,8 @@ process ligate_chunks {
 	cache	 "lenient"
 	memory "4 GB"
 	time "12h"
-	
+	storeDir "${params.out}/results/ligated"
+
 	input:
 		tuple val(pair_id), val(chrom), path(imputed_bcf), path(imputed_bcf_index)
 	
@@ -166,9 +187,9 @@ process merge_chrom_sample {
 		tuple val(pair_id), path(imputed_bcf)
 	
 	output:
-		tuple val(pair_id), path('*.imputed.bcf*')
+		tuple val(pair_id), path("${pair_id}.imputed.bcf"), path("${pair_id}.imputed.bcf.csi")
 
-	publishDir "${params.out}/results/imputed", pattern: "${pair_id}.imputed.bcf*", mode: "symlink"
+	storeDir "${params.out}/results/imputed"
 
 	"""
 	for f in ${imputed_bcf}; do echo "\${f}"; done | sort -V > files_list.txt
@@ -181,7 +202,14 @@ workflow {
 	// Reference FASTA + its BWA/samtools index files are staged into the task dir so the
 	// Parabricks container can see them (fq2bam needs *.amb, *.ann, *.bwt, *.pac, *.sa, *.fai).
 	ref_index = Channel.fromPath("${params.referenceGenome}.{amb,ann,bwt,pac,sa,fai}", checkIfExists: true).collect()
-	aligned_reads = align(Channel.fromFilePairs( params.reads, followLinks: true), Channel.value(ref), ref_index)[0]
+	samples = Channel.fromFilePairs( params.reads, followLinks: true )
+		.branch {
+			done: file("${params.out}/results/imputed/${it[0]}.imputed.bcf").exists() && file("${params.out}/results/imputed/${it[0]}.imputed.bcf.csi").exists()
+			todo: true
+		}
+	samples.done.view { "Skipping ${it[0]}: ${params.out}/results/imputed/${it[0]}.imputed.bcf already exists" }
+
+	aligned_reads = align(samples.todo, Channel.value(ref), ref_index)[0]
 	// aligned_reads = Channel.fromPath( params.study_bams, followLinks: true) | map { bam -> [bam.getBaseName(), bam, bam+".bai"]}
 	chunks = Channel.fromPath(params.reference_sites_vcfs) | map{ vcf -> [vcf, vcf + (vcf.getExtension() == "bcf" ? ".csi" : ".csi")] } | chunk
 	reference_vcfs = Channel.fromPath(params.reference_vcfs).map{ file -> [file, file + (file.getExtension() == "bcf" ? ".csi" : ".tbi")] } | reference_by_chrom
